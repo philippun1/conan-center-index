@@ -43,6 +43,8 @@ class CyrusSaslConan(ConanFile):
         "with_mysql": [True, False],
         "with_sqlite3": [True, False],
         "with_saslauthd": [True, False],
+        "with_sasldb": [True, False],
+        "with_dblib": ["none", "lmdb"],
     }
     default_options = {
         "shared": False,
@@ -60,6 +62,8 @@ class CyrusSaslConan(ConanFile):
         "with_mysql": False,
         "with_sqlite3": False,
         "with_saslauthd": True,
+        "with_sasldb": False,
+        "with_dblib": "none",
     }
 
     def export_sources(self):
@@ -78,7 +82,6 @@ class CyrusSaslConan(ConanFile):
             del self.options.with_postgresql
             del self.options.with_mysql
             del self.options.with_sqlite3
-            del self.options.with_gssapi
 
     def configure(self):
         if self.options.shared:
@@ -100,8 +103,12 @@ class CyrusSaslConan(ConanFile):
             self.requires("sqlite3/3.44.2")
         if self.options.get_safe("with_gssapi"):
             self.requires("krb5/1.21.2")
+        if self.options.get_safe("with_dblib", default="none") == "lmdb":
+            self.requires("lmdb/0.9.31")
 
     def validate(self):
+        if self.options.get_safe("with_sasldb") and self.options.get_safe("with_dblib", default="none") == "none":
+            raise ConanInvalidConfiguration("with_dblib must not be \"none\" if with_sasldb is True")
         if is_msvc(self) and not self.options.shared:
             raise ConanInvalidConfiguration("Static library output is not supported when building with MSVC")
 
@@ -126,7 +133,7 @@ class CyrusSaslConan(ConanFile):
         tc.configure_args.extend([
             "--disable-sample",
             "--disable-macos-framework",
-            "--with-dblib=none",
+            "--with-dblib={}".format(self.options.with_dblib),
             "--with-openssl={}".format(yes_no(self.options.with_openssl)),
             "--enable-digest={}".format(yes_no(self.options.with_digest)),
             "--enable-scram={}".format(yes_no(self.options.with_scram)),
@@ -146,6 +153,14 @@ class CyrusSaslConan(ConanFile):
         ])
         if self.options.with_gssapi:
             tc.configure_args.append("--with-gss_impl=mit")
+        if self.options.with_sasldb:
+            tc.configure_args.append("--enable-auth-sasldb")
+        if self.options.with_dblib == "lmdb":
+            # lmdb include/lib path needs to be set dynamically depending on lmdb conan package location
+            info = self.dependencies["lmdb"].cpp_info
+            tc.extra_cxxflags.append(f"-I{info.includedirs[0]}")
+            tc.extra_cxxflags.append(f"-L{info.libdirs[0]}")
+            tc.configure_args.append("--with-dblib=lmdb")
         tc.generate()
 
         deps = AutotoolsDeps(self)
@@ -172,6 +187,23 @@ class CyrusSaslConan(ConanFile):
         return "Debug" if self.settings.build_type == "Debug" else "Release"
 
     def _generate_msvc(self):
+        if self.options.get_safe("with_dblib", default="none") == "lmdb":
+            # lmdb include/lib path is not set correctly in the default props/vcxproj file
+            # needs to be set dynamically depending on lmdb conan package location
+            info = self.dependencies["lmdb"].cpp_info
+            replace_in_file(
+                self, os.path.join(self.source_folder, "win32", "sasldb.props"),
+                "<AdditionalIncludeDirectories>",
+                f"<AdditionalIncludeDirectories>{info.includedirs[0]};")
+            replace_in_file(
+                self, os.path.join(self.source_folder, "win32", "sasldb.props"),
+                "<AdditionalDependencies>lmdb.lib",
+                f"<AdditionalDependencies>{info.libdirs[0]}\\lmdb.lib")
+            replace_in_file(
+                self, os.path.join(self.source_folder, "win32", "sasldb.vcxproj"),
+                "<AdditionalDependencies>lmdb.lib",
+                f"<AdditionalDependencies>{info.libdirs[0]}\\lmdb.lib")
+
         tc = MSBuildToolchain(self)
         tc.configuration = self._msbuild_configuration
         # disable OpenSSL 3 warnings, which get raised as errors
@@ -214,8 +246,8 @@ class CyrusSaslConan(ConanFile):
         msbuild.build_type = self._msbuild_configuration
         msbuild.build(sln=os.path.join(self.source_folder, "win32", "cyrus-sasl-common.sln"))
         msbuild.build(sln=os.path.join(self.source_folder, "win32", "cyrus-sasl-core.sln"))
-        # TODO: add sasldb support
-        # msbuild.build(sln=os.path.join(self.source_folder, "win32", "cyrus-sasl-sasldb.sln"))
+        if self.options.get_safe("with_sasldb"):
+            msbuild.build(sln=os.path.join(self.source_folder, "win32", "cyrus-sasl-sasldb.sln"))
         if self.options.get_safe("with_gssapi"):
             msbuild.build(sln=os.path.join(self.source_folder, "win32", "cyrus-sasl-gssapiv2.sln"))
 
@@ -236,6 +268,10 @@ class CyrusSaslConan(ConanFile):
         if is_msvc(self):
             copy(self, "*/sasl2.lib", os.path.join(self.source_folder, "win32"), os.path.join(self.package_folder, "lib"), keep_path=False)
             copy(self, "*/sasl2.dll", os.path.join(self.source_folder, "win32"), os.path.join(self.package_folder, "bin"), keep_path=False)
+            if self.options.get_safe("with_sasldb"):
+                copy(self, "*/plugin_sasldb.dll", os.path.join(self.source_folder, "win32"), os.path.join(self.package_folder, "bin", "sasl2"), keep_path=False)
+            if self.options.get_safe("with_gssapi"):
+                copy(self, "*/plugin_gssapiv2.dll", os.path.join(self.source_folder, "win32"), os.path.join(self.package_folder, "bin", "sasl2"), keep_path=False)
             copy(self, "*.h", os.path.join(self.source_folder, "include"), os.path.join(self.package_folder, "include", "sasl"))
         else:
             autotools = Autotools(self)
